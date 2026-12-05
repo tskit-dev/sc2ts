@@ -85,24 +85,17 @@ def hmm_parameters(ts, num_mismatches, deletions_as_missing=False):
     return float(recombination), float(mismatch)
 
 
-def find_path(ts, h, num_mismatches=3, deletions_as_missing=False, prune_threshold=None):
+def viterbi(ts, h, num_mismatches=3, deletions_as_missing=False, prune_threshold=None):
     """
     Run tsls as match_tsls does, returning (left, right, parent, match), with
     the path in right-to-left order.
     """
     hmm_ts = si.make_hmm_tree_sequence(ts)
     recombination, mismatch = hmm_parameters(ts, num_mismatches, deletions_as_missing)
-    m = ts.num_sites
-    hmm = tsls.Hmm(
-        hmm_ts,
-        np.full(m, recombination),
-        np.full(m, mismatch),
-        prune_threshold=prune_threshold,
-    )
-    match = np.zeros(m, dtype=np.int8)
+    hmm = tsls.Hmm(hmm_ts)
     h = np.asarray(h, dtype=np.int8)
-    left, right, parent = hmm.find_path(h, 0, m, match)
-    return left, right, parent, match
+    match = hmm.viterbi(h, recombination, mismatch, prune_threshold=prune_threshold)
+    return match.left, match.right, match.parent, match.matched_haplotype
 
 
 def path_cost(h, parent, match, num_mismatches):
@@ -122,7 +115,7 @@ class TestAlleles:
         ts = panel_ts(5)
         for u in [1, 2, 3]:
             h = node_haplotype(ts, u)
-            left, right, parent, match = find_path(ts, h)
+            left, right, parent, match = viterbi(ts, h)
             _, _, parent = si.copy_node1_for_node0(left, right, parent)
             assert list(parent) == [u]
             np.testing.assert_array_equal(match, h)
@@ -137,7 +130,7 @@ class TestAlleles:
         ts = tables.tree_sequence()
         h = reference_haplotype(ts)
         h[3] = si.DELETION
-        _, _, parent, match = find_path(ts, h)
+        _, _, parent, match = viterbi(ts, h)
         assert list(parent) == [u]
         assert match[3] == si.DELETION
 
@@ -145,7 +138,7 @@ class TestAlleles:
         ts = panel_ts(5)
         h = node_haplotype(ts, 3)
         h[[0, PANEL_LEFT + 1, NUM_SITES - 1]] = -1
-        _, _, parent, match = find_path(ts, h)
+        _, _, parent, match = viterbi(ts, h)
         assert list(parent) == [3]
         np.testing.assert_array_equal(match, node_haplotype(ts, 3))
 
@@ -164,11 +157,10 @@ class TestVestigialRoot:
         # copying node 1 where tsls copies node 0 is exact.
         hmm_ts = si.make_hmm_tree_sequence(ts)
         recombination, mismatch = hmm_parameters(ts, 3)
-        m = ts.num_sites
-        hmm = tsls.Hmm(hmm_ts, np.full(m, recombination), np.full(m, mismatch))
+        hmm = tsls.Hmm(hmm_ts)
         h = node_haplotype(ts, 1)
         h[5] = si.DELETION
-        _, _, matrix = hmm.viterbi_matrix(h)
+        matrix = hmm.viterbi_matrix(h, recombination, mismatch).matrix
         V = matrix.decode([0, 1])
         np.testing.assert_array_equal(V[:, 0], V[:, 1])
 
@@ -177,7 +169,7 @@ class TestVestigialRoot:
         ts = reference_ts()
         h = reference_haplotype(ts)
         h[2] = si.DELETION
-        _, _, parent, _ = find_path(ts, h)
+        _, _, parent, _ = viterbi(ts, h)
         assert set(parent) <= {0, 1}
         left, right, parent = si.copy_node1_for_node0(
             np.array([30.0, 10.0, 0.0]),
@@ -214,7 +206,7 @@ class TestIsolatedNodes:
         tables.mutations.keep_rows(tables.mutations.node != 3)
         detached = tables.tree_sequence()
         h = node_haplotype(ts, 3)
-        _, _, parent, _ = find_path(detached, h)
+        _, _, parent, _ = viterbi(detached, h)
         assert 3 not in parent
 
     def test_future_node_not_copied(self):
@@ -249,7 +241,7 @@ class TestCostModel:
         j = k + delta
         ts = panel_ts(j)
         h = self.query(ts)
-        left, _, parent, match = find_path(
+        left, _, parent, match = viterbi(
             ts, h, num_mismatches=k, deletions_as_missing=deletions_as_missing
         )
         if j >= k:
@@ -324,9 +316,9 @@ class TestCostThreshold:
             h[NUM_SITES // 2 :] = node_haplotype(ts, b)[NUM_SITES // 2 :]
             sites = rng.choice(NUM_SITES, size=rng.integers(0, 3), replace=False)
             h[sites] = (h[sites] + 1) % 5
-            _, _, parent, match = find_path(ts, h, k)
+            _, _, parent, match = viterbi(ts, h, k)
             optimum = path_cost(h, parent, match, k)
-            _, _, parent, match = find_path(ts, h, k, prune_threshold=threshold)
+            _, _, parent, match = viterbi(ts, h, k, prune_threshold=threshold)
             cost = path_cost(h, parent, match, k)
             assert cost >= optimum
             if optimum <= max_cost:
@@ -351,7 +343,7 @@ class TestPathFormat:
         ts = panel_ts(4)
         h = node_haplotype(ts, 2)
         h[PANEL_LEFT:] = node_haplotype(ts, 3)[PANEL_LEFT:]
-        left, right, parent, match = find_path(ts, h)
+        left, right, parent, match = viterbi(ts, h)
         assert list(parent) == [3, 2]
         assert left[-1] == 0
         assert right[0] == ts.sequence_length
@@ -365,7 +357,7 @@ class TestPathFormat:
     def test_matched_haplotype_whole_sequence(self):
         ts = panel_ts(4)
         h = node_haplotype(ts, 3)
-        _, _, _, match = find_path(ts, h)
+        _, _, _, match = viterbi(ts, h)
         assert np.all(match >= 0)
 
 
@@ -379,11 +371,11 @@ class TestThreads:
         H = rng.integers(0, 5, size=(40, m)).astype(np.int8)
 
         def run(h):
-            hmm = tsls.Hmm(hmm_ts, np.full(m, recombination), np.full(m, mismatch))
-            match = np.zeros(m, dtype=np.int8)
-            path = hmm.find_path(h, 0, m, match)
+            hmm = tsls.Hmm(hmm_ts)
+            match = hmm.viterbi(h, np.full(m, recombination), np.full(m, mismatch))
             assert hmm.total_memory > 0
-            return [array.tolist() for array in path] + [match.tolist()]
+            arrays = [match.left, match.right, match.parent, match.matched_haplotype]
+            return [array.tolist() for array in arrays]
 
         serial = [run(h) for h in H]
         with cf.ThreadPoolExecutor(max_workers=4) as executor:
