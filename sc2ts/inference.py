@@ -1750,24 +1750,23 @@ class MatchingManager:
     def run_match(self, work, thread_index):
 
         h = work.haplotype
-        num_sites = len(h)
-        matcher = tsls.Hmm(
-            self.hmm_ts,
-            recombination=np.full(num_sites, work.recombination),
-            mismatch=np.full(num_sites, work.mismatch),
-            prune_threshold=work.prune_threshold,
-        )
+        matcher = tsls.Hmm(self.hmm_ts)
         with self.matchers_lock:
             assert self.matchers[thread_index] is None
             self.matchers[thread_index] = matcher
 
         is_missing = h == MISSING
-        m = np.full(num_sites, MISSING, dtype=np.int8)
 
         before = time.thread_time()
-        match_path = matcher.find_path(h, 0, num_sites, m)
+        match = matcher.viterbi(
+            h,
+            work.recombination,
+            work.mismatch,
+            prune_threshold=work.prune_threshold,
+        )
         duration = time.thread_time() - before
-        match_path = copy_node1_for_node0(*match_path)
+        match_path = copy_node1_for_node0(match.left, match.right, match.parent)
+        m = match.matched_haplotype
 
         path = []
         for left, right, parent in zip(*match_path):
@@ -1796,7 +1795,7 @@ class MatchingManager:
             f"Found path len={path_len} and muts={num_muts} L={likelihood:.2g} "
             f"(prune_threshold={work.prune_threshold:.2g}) "
             f"for {work.strain} in {duration:.3f}s "
-            f"mean_tb_size={matcher.mean_traceback_size:.1f} "
+            f"mean_tb_size={match.mean_traceback_size:.1f} "
             f"match_mem={humanize.naturalsize(matcher.total_memory, binary=True)}"
         )
         with self.matchers_lock:
