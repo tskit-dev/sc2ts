@@ -14,7 +14,6 @@ import pathlib
 import pickle
 import random
 import sqlite3
-import threading
 import time
 
 import humanize
@@ -1673,16 +1672,16 @@ def copy_node1_for_node0(left, right, parent):
     return left[is_run_end], right[is_run_start], parent[is_run_start]
 
 
-def make_hmm_tree_sequence(ts, mirror_coordinates=False):
+def make_hmm_index(ts, mirror_coordinates=False):
     """
-    Return the tsls.TreeSequence to match against the specified tree
-    sequence, with its coordinates mirrored if specified.
+    Return the tsls.Index to match against the specified tree sequence,
+    with its coordinates mirrored if specified.
     """
     if mirror_coordinates:
         ts = mirror_ts_coordinates(ts)
     ts = tree_ops.insert_vestigial_root_edge(ts)
     check_vestigial_root(ts)
-    return tsls.TreeSequence(ts, alleles=HMM_ALLELES)
+    return tsls.Index(ts, alleles=HMM_ALLELES)
 
 
 def cost_threshold(max_cost, num_mismatches, mismatch, recombination, num_nodes):
@@ -1709,133 +1708,57 @@ def cost_threshold(max_cost, num_mismatches, mismatch, recombination, num_nodes)
     return min(thresholds)
 
 
-class MatchingManager:
-    def __init__(self, hmm_ts, work, num_threads, progress_bar, memory_limit):
-        self.hmm_ts = hmm_ts
-        if num_threads < 0:
-            num_threads = os.cpu_count()
-        logger.debug(f"Matching with {num_threads} threads")
-        self.num_threads = num_threads
-        self.matchers = [None for _ in range(max(num_threads, 1))]
-        self.matchers_lock = threading.Lock()
-        # This is a thread-safe operation, so we don't need locks on the
-        # work and results lists.
-        self.work = collections.deque(work)
-        self.results = collections.deque()
-        self.progress_bar = progress_bar
-        self.memory_limit = 2**64 if memory_limit <= 0 else memory_limit
-        if self.num_threads > 0:
-            self.threads = [
-                threading.Thread(target=self.match_worker, args=(j,))
-                for j in range(num_threads)
-            ]
+def run_match(hmm, work):
+    """
+    Match the haplotype of the specified MatchWork with the tsls.Hmm, and
+    return the work and its HmmMatch. A tsls.MatchingManager calls this in
+    its worker threads.
+    """
+    h = work.haplotype
+    is_missing = h == MISSING
 
-    def run(self):
-        if self.num_threads == 0:
-            logger.debug(f"Running {len(self.work)} matches synchronously")
-            for w in self.work:
-                self.run_match(w, 0)
-        else:
-            for thread in self.threads:
-                thread.start()
-            logger.debug(
-                f"Running {len(self.work)} matches in {len(self.threads)} threads"
+    before = time.thread_time()
+    match = hmm.viterbi(
+        h,
+        work.recombination,
+        work.mismatch,
+        prune_threshold=work.prune_threshold,
+    )
+    duration = time.thread_time() - before
+    match_path = copy_node1_for_node0(match.left, match.right, match.parent)
+    m = match.matched_haplotype
+
+    path = []
+    for left, right, parent in zip(*match_path):
+        path.append(PathSegment(int(left), int(right), int(parent)))
+    mutations = []
+    # Mask out the imputed sites
+    m[is_missing] = MISSING
+    for site_id in np.where(h != m)[0]:
+        derived_state = core.IUPAC_ALLELES[h[site_id]]
+        inherited_state = core.IUPAC_ALLELES[m[site_id]]
+        mutations.append(
+            MatchMutation(
+                site_id=int(site_id),
+                derived_state=derived_state,
+                inherited_state=inherited_state,
             )
-            for j in range(self.num_threads):
-                self.threads[j].join()
-                self.threads[j] = None
-            logger.debug("Match worker threads completed")
-        self.progress_bar.close()
-
-    def run_match(self, work, thread_index):
-
-        h = work.haplotype
-        matcher = tsls.Hmm(self.hmm_ts)
-        with self.matchers_lock:
-            assert self.matchers[thread_index] is None
-            self.matchers[thread_index] = matcher
-
-        is_missing = h == MISSING
-
-        before = time.thread_time()
-        match = matcher.viterbi(
-            h,
-            work.recombination,
-            work.mismatch,
-            prune_threshold=work.prune_threshold,
         )
-        duration = time.thread_time() - before
-        match_path = copy_node1_for_node0(match.left, match.right, match.parent)
-        m = match.matched_haplotype
 
-        path = []
-        for left, right, parent in zip(*match_path):
-            path.append(PathSegment(int(left), int(right), int(parent)))
-        mutations = []
-        # Mask out the imputed sites
-        m[is_missing] = MISSING
-        for site_id in np.where(h != m)[0]:
-            derived_state = core.IUPAC_ALLELES[h[site_id]]
-            inherited_state = core.IUPAC_ALLELES[m[site_id]]
-            mutations.append(
-                MatchMutation(
-                    site_id=int(site_id),
-                    derived_state=derived_state,
-                    inherited_state=inherited_state,
-                )
-            )
+    path_len = len(match_path[0])
+    num_muts = np.sum(m != h)
+    likelihood = work.rho ** (path_len - 1) * work.mu**num_muts
+    cost = work.num_mismatches * (path_len - 1) + num_muts
+    hmm_match = HmmMatch(path, mutations, likelihood=likelihood, cost=cost)
 
-        path_len = len(match_path[0])
-        num_muts = np.sum(m != h)
-        likelihood = work.rho ** (path_len - 1) * work.mu**num_muts
-        cost = work.num_mismatches * (path_len - 1) + num_muts
-        hmm_match = HmmMatch(path, mutations, likelihood=likelihood, cost=cost)
-
-        logger.debug(
-            f"Found path len={path_len} and muts={num_muts} L={likelihood:.2g} "
-            f"(prune_threshold={work.prune_threshold:.2g}) "
-            f"for {work.strain} in {duration:.3f}s "
-            f"mean_tb_size={match.mean_traceback_size:.1f} "
-            f"match_mem={humanize.naturalsize(matcher.total_memory, binary=True)}"
-        )
-        with self.matchers_lock:
-            self.matchers[thread_index] = None
-        self.results.append((work, hmm_match))
-        self.progress_bar.update()
-
-    def total_matcher_memory(self):
-        total_memory = 0
-        active_matchers = 0
-        with self.matchers_lock:
-            for matcher in self.matchers:
-                if matcher is not None:
-                    active_matchers += 1
-                    total_memory += matcher.total_memory
-        logger.debug(
-            f"Total matcher memory (active={active_matchers})="
-            f"{humanize.naturalsize(total_memory, binary=True)}"
-        )
-        return total_memory
-
-    def match_worker(self, thread_index):
-        """
-        Start the match worker, and read work from the queue until completed.
-        """
-        logger.debug(f"Starting match worker thread {thread_index}")
-        while True:
-            if len(self.work) == 0:
-                logger.debug(f"Thread {thread_index} work done, exiting")
-                return
-            work = self.work.popleft()
-            wait_count = 0
-            while self.total_matcher_memory() > self.memory_limit:
-                logger.debug(
-                    f"Thread {thread_index} Over memory budget: waiting {wait_count}"
-                )
-                time.sleep(1)
-                wait_count += 1
-            logger.debug(f"Starting match {work.strain} in thread {thread_index}")
-            self.run_match(work, thread_index)
+    logger.debug(
+        f"Found path len={path_len} and muts={num_muts} L={likelihood:.2g} "
+        f"(prune_threshold={work.prune_threshold:.2g}) "
+        f"for {work.strain} in {duration:.3f}s "
+        f"mean_tb_size={match.mean_traceback_size:.1f} "
+        f"match_mem={humanize.naturalsize(hmm.total_memory, binary=True)}"
+    )
+    return work, hmm_match
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1883,7 +1806,7 @@ def match_tsls(
     # Detach any future (negative-time) nodes so that samples can't copy from
     # them. Node IDs are preserved, so the returned match paths stay valid.
     ts = tree_ops.detach_future_nodes(ts)
-    hmm_ts = make_hmm_tree_sequence(ts, mirror_coordinates)
+    index = make_hmm_index(ts, mirror_coordinates)
 
     # tsls divides the recombination probability between the nodes, and
     # sc2ts's rho is the odds of switching to a given node.
@@ -1922,10 +1845,24 @@ def match_tsls(
             )
         )
 
-    bar = get_progress(work, progress_title, progress_phase, show_progress)
-    manager = MatchingManager(hmm_ts, work, num_threads, bar, memory_limit)
-    manager.run()
-    results = {work.strain: hmm_match for work, hmm_match in manager.results}
+    if num_threads < 0:
+        num_threads = os.cpu_count()
+    logger.debug(f"Running {len(work)} matches with {num_threads} threads")
+    results = {}
+    with tsls.MatchingManager(
+        index,
+        num_threads=num_threads,
+        memory_limit=memory_limit if memory_limit > 0 else None,
+    ) as manager:
+        bar = get_progress(
+            manager.run(run_match, work),
+            progress_title,
+            progress_phase,
+            show_progress,
+            total=len(work),
+        )
+        for match_work, hmm_match in bar:
+            results[match_work.strain] = hmm_match
 
     for sample in samples:
         raw_hmm_match = results[sample.strain]

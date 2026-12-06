@@ -90,9 +90,9 @@ def viterbi(ts, h, num_mismatches=3, deletions_as_missing=False, prune_threshold
     Run tsls as match_tsls does, returning (left, right, parent, match), with
     the path in right-to-left order.
     """
-    hmm_ts = si.make_hmm_tree_sequence(ts)
+    index = si.make_hmm_index(ts)
     recombination, mismatch = hmm_parameters(ts, num_mismatches, deletions_as_missing)
-    hmm = tsls.Hmm(hmm_ts)
+    hmm = tsls.Hmm(index)
     h = np.asarray(h, dtype=np.int8)
     match = hmm.viterbi(h, recombination, mismatch, prune_threshold=prune_threshold)
     return match.left, match.right, match.parent, match.matched_haplotype
@@ -108,8 +108,8 @@ def path_cost(h, parent, match, num_mismatches):
 class TestAlleles:
     def test_hmm_alleles_are_iupac_codes(self):
         assert si.HMM_ALLELES == list(sc2ts.IUPAC_ALLELES[:5])
-        hmm_ts = si.make_hmm_tree_sequence(reference_ts())
-        assert np.all(hmm_ts.num_alleles == 5)
+        index = si.make_hmm_index(reference_ts())
+        assert np.all(index.num_alleles == 5)
 
     def test_copy_node_exactly(self):
         ts = panel_ts(5)
@@ -147,7 +147,7 @@ class TestAlleles:
         tables = ts.dump_tables()
         tables.mutations.add_row(site=3, node=1, derived_state="N")
         with pytest.raises(ValueError, match="not in its site's list of alleles"):
-            tsls.TreeSequence(tables.tree_sequence(), alleles=si.HMM_ALLELES)
+            tsls.Index(tables.tree_sequence(), alleles=si.HMM_ALLELES)
 
 
 class TestVestigialRoot:
@@ -155,9 +155,9 @@ class TestVestigialRoot:
     def test_node0_ties_node1(self, ts):
         # Node 0 has the same Viterbi value as node 1 at every site, so
         # copying node 1 where tsls copies node 0 is exact.
-        hmm_ts = si.make_hmm_tree_sequence(ts)
+        index = si.make_hmm_index(ts)
         recombination, mismatch = hmm_parameters(ts, 3)
-        hmm = tsls.Hmm(hmm_ts)
+        hmm = tsls.Hmm(index)
         h = node_haplotype(ts, 1)
         h[5] = si.DELETION
         matrix = hmm.viterbi_matrix(h, recombination, mismatch).matrix
@@ -184,7 +184,7 @@ class TestVestigialRoot:
         tables = reference_ts().dump_tables()
         tables.mutations.add_row(site=0, node=1, derived_state="T")
         with pytest.raises(ValueError, match="vestigial root"):
-            si.make_hmm_tree_sequence(tables.tree_sequence())
+            si.make_hmm_index(tables.tree_sequence())
 
     def test_other_child_of_node0(self):
         ts = reference_ts()
@@ -362,16 +362,51 @@ class TestPathFormat:
 
 
 class TestThreads:
-    def test_shared_tree_sequence(self):
+    @pytest.mark.parametrize("num_threads", [-1, 0, 1, 4])
+    @pytest.mark.parametrize("memory_limit", [-1, 0, 1, 2**40])
+    def test_match_tsls(self, num_threads, memory_limit):
+        # match_tsls runs the matches in a tsls.MatchingManager, which keeps
+        # an Hmm for each thread. The matches are the same as with a new Hmm
+        # for each, whatever the number of threads and the memory limit.
+        k = 3
         ts = panel_ts(5)
-        hmm_ts = si.make_hmm_tree_sequence(ts)
+        rng = np.random.default_rng(1)
+        H = rng.integers(0, 5, size=(40, ts.num_sites)).astype(np.int8)
+        samples = [
+            si.Sample(f"sample{j}", "2020-01-01", haplotype=h) for j, h in enumerate(H)
+        ]
+        si.match_tsls(
+            samples,
+            ts,
+            num_mismatches=k,
+            mismatch_threshold=100,
+            num_threads=num_threads,
+            memory_limit=memory_limit,
+        )
+        recombination, mismatch = hmm_parameters(ts, k)
+        threshold = si.cost_threshold(100, k, mismatch, recombination, ts.num_nodes)
+        for sample in samples:
+            h = sample.haplotype
+            left, right, parent, match = viterbi(ts, h, k, prune_threshold=threshold)
+            left, right, parent = si.copy_node1_for_node0(left, right, parent)
+            hmm_match = sample.hmm_match
+            assert hmm_match.parents == list(parent[::-1])
+            assert [seg.left for seg in hmm_match.path] == list(left[::-1])
+            assert [seg.right for seg in hmm_match.path] == list(right[::-1])
+            assert hmm_match.cost == path_cost(h, parent, match, k)
+            sites = [mutation.site_id for mutation in hmm_match.mutations]
+            assert sites == list(np.where(match != h)[0])
+
+    def test_shared_index(self):
+        ts = panel_ts(5)
+        index = si.make_hmm_index(ts)
         recombination, mismatch = hmm_parameters(ts, 3)
         m = ts.num_sites
         rng = np.random.default_rng(1)
         H = rng.integers(0, 5, size=(40, m)).astype(np.int8)
 
         def run(h):
-            hmm = tsls.Hmm(hmm_ts)
+            hmm = tsls.Hmm(index)
             match = hmm.viterbi(h, np.full(m, recombination), np.full(m, mismatch))
             assert hmm.total_memory > 0
             arrays = [match.left, match.right, match.parent, match.matched_haplotype]
