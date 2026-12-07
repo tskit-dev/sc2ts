@@ -37,7 +37,7 @@ sc2ts = "sc2ts.cli:cli"
 inference = [
   "scipy",
   "biotite>=2",
-  "tsls",
+  "tsls==0.1.0a1",
   "pyfaidx",
   "numba",
 ]
@@ -57,7 +57,7 @@ test = [
   # inference and debug deps needed by the test suite
   "scipy",
   "biotite>=2",
-  "tsls",
+  "tsls==0.1.0a1",
   "pyfaidx",
   "numba",
   "matplotlib",
@@ -74,7 +74,7 @@ docs = [
   # docs require running the CLI, which means the full inference deps are needed
   "scipy",
   "biotite>=2",
-  "tsls",
+  "tsls==0.1.0a1",
   "pyfaidx",
   "numba",
 ]
@@ -94,10 +94,6 @@ dev = [
   {include-group = "packaging"},
   "jupyter",
 ]
-
-[tool.uv.sources]
-# tsls isn't on PyPI yet, so build it from GitHub.
-tsls = { git = "https://github.com/tskit-dev/tsls" }
 
 [build-system]
 requires = [
