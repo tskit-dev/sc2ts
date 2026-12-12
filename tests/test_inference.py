@@ -1,8 +1,6 @@
-import dataclasses
 import hashlib
 import json
 
-import msprime
 import numpy as np
 import numpy.testing as nt
 import pandas as pd
@@ -274,19 +272,17 @@ class TestTinyGenomeInference:
 
 
 class TestMatchTsls:
-    def match_tsls(self, samples, ts, mirror_coordinates=False, **kwargs):
+    def match_tsls(self, samples, ts, **kwargs):
         si.match_tsls(
             samples=samples,
             ts=ts,
             num_mismatches=3,
             mismatch_threshold=20,
-            mirror_coordinates=mirror_coordinates,
             **kwargs,
         )
         return [s.hmm_match for s in samples]
 
-    @pytest.mark.parametrize("mirror", [False, True])
-    def test_match_reference(self, mirror):
+    def test_match_reference(self):
         ts = util.initial_ts()
         tables = ts.dump_tables()
         tables.sites.truncate(20)
@@ -296,14 +292,13 @@ class TestMatchTsls:
         a = jit.encode_alleles(alignment)
         h = a[ts.sites_position.astype(int)]
         samples = [si.Sample("test", "2020-01-01", haplotype=h)]
-        matches = self.match_tsls(samples, ts, mirror_coordinates=mirror)
+        matches = self.match_tsls(samples, ts)
         assert matches[0].breakpoints == [0, ts.sequence_length]
         assert matches[0].parents == [ts.num_nodes - 1]
         assert len(matches[0].mutations) == 0
 
-    @pytest.mark.parametrize("mirror", [False, True])
     @pytest.mark.parametrize("site_id", [0, 10, 19])
-    def test_match_reference_one_mutation(self, mirror, site_id):
+    def test_match_reference_one_mutation(self, site_id):
         ts = util.initial_ts()
         tables = ts.dump_tables()
         tables.sites.truncate(20)
@@ -315,7 +310,7 @@ class TestMatchTsls:
         samples = [si.Sample("test", "2020-01-01", haplotype=h)]
         # Mutate to gap
         h[site_id] = sc2ts.IUPAC_ALLELES.index("-")
-        matches = self.match_tsls(samples, ts, mirror_coordinates=mirror)
+        matches = self.match_tsls(samples, ts)
         assert matches[0].breakpoints == [0, ts.sequence_length]
         assert matches[0].parents == [ts.num_nodes - 1]
         assert len(matches[0].mutations) == 1
@@ -327,9 +322,8 @@ class TestMatchTsls:
         assert not mut.is_reversion
         assert not mut.is_immediate_reversion
 
-    @pytest.mark.parametrize("mirror", [False, True])
     @pytest.mark.parametrize("allele", range(5))
-    def test_match_reference_all_same(self, mirror, allele):
+    def test_match_reference_all_same(self, allele):
         ts = util.initial_ts()
         tables = ts.dump_tables()
         tables.sites.truncate(20)
@@ -340,7 +334,7 @@ class TestMatchTsls:
         ref = a[ts.sites_position.astype(int)]
         h = np.zeros_like(ref) + allele
         samples = [si.Sample("test", "2020-01-01", haplotype=h)]
-        matches = self.match_tsls(samples, ts, mirror_coordinates=mirror)
+        matches = self.match_tsls(samples, ts)
         assert matches[0].breakpoints == [0, ts.sequence_length]
         assert matches[0].parents == [ts.num_nodes - 1]
         muts = matches[0].mutations
@@ -408,87 +402,6 @@ class TestMatchTsls:
         assert matches[0].parents == [1]
         assert len(matches[0].mutations) == 1
         assert matches[0].mutations[0].site_id == site_id
-
-
-class TestMirrorTsCoords:
-    def test_dense_sites_example(self):
-        tree = tskit.Tree.generate_balanced(2, span=10)
-        tables = tree.tree_sequence.dump_tables()
-        tables.sites.add_row(0, "A")
-        tables.sites.add_row(2, "C")
-        tables.sites.add_row(5, "-")
-        tables.sites.add_row(8, "G")
-        tables.sites.add_row(9, "T")
-        ts1 = tables.tree_sequence()
-        ts2 = sc2ts.inference.mirror_ts_coordinates(ts1)
-        assert ts2.num_sites == ts1.num_sites
-        assert list(ts2.sites_position) == [0, 1, 4, 7, 9]
-        assert "".join(site.ancestral_state for site in ts2.sites()) == "TG-CA"
-
-    def test_sparse_sites_example(self):
-        tree = tskit.Tree.generate_balanced(2, span=100)
-        tables = tree.tree_sequence.dump_tables()
-        tables.sites.add_row(10, "A")
-        tables.sites.add_row(12, "C")
-        tables.sites.add_row(15, "-")
-        tables.sites.add_row(18, "G")
-        tables.sites.add_row(19, "T")
-        ts1 = tables.tree_sequence()
-        ts2 = sc2ts.inference.mirror_ts_coordinates(ts1)
-        assert ts2.num_sites == ts1.num_sites
-        assert list(ts2.sites_position) == [80, 81, 84, 87, 89]
-        assert "".join(site.ancestral_state for site in ts2.sites()) == "TG-CA"
-
-    def check_double_mirror(self, ts):
-        mirror = sc2ts.inference.mirror_ts_coordinates(ts)
-        for h1, h2 in zip(ts.haplotypes(), mirror.haplotypes()):
-            assert h1 == h2[::-1]
-        double_mirror = sc2ts.inference.mirror_ts_coordinates(mirror)
-        ts.tables.assert_equals(double_mirror.tables)
-
-    @pytest.mark.parametrize("n", [2, 3, 13, 20])
-    def test_single_tree_no_mutations(self, n):
-        ts = msprime.sim_ancestry(n, random_seed=42)
-        self.check_double_mirror(ts)
-
-    @pytest.mark.parametrize("n", [2, 3, 13, 20])
-    def test_multiple_trees_no_mutations(self, n):
-        ts = msprime.sim_ancestry(
-            n,
-            sequence_length=100,
-            recombination_rate=1,
-            random_seed=420,
-        )
-        assert ts.num_trees > 1
-        self.check_double_mirror(ts)
-
-    @pytest.mark.parametrize("n", [2, 3, 13, 20])
-    def test_single_tree_mutations(self, n):
-        ts = msprime.sim_ancestry(n, sequence_length=100, random_seed=42234)
-        ts = msprime.sim_mutations(ts, rate=0.01, random_seed=32234)
-        assert ts.num_sites > 2
-        self.check_double_mirror(ts)
-
-    @pytest.mark.parametrize("n", [2, 3, 13, 20])
-    def test_multiple_tree_mutations(self, n):
-        ts = msprime.sim_ancestry(
-            n, sequence_length=100, recombination_rate=0.1, random_seed=1234
-        )
-        ts = msprime.sim_mutations(ts, rate=0.1, random_seed=334)
-        assert ts.num_sites > 2
-        assert ts.num_trees > 2
-        self.check_double_mirror(ts)
-
-    def test_high_recomb_mutation(self):
-        # Example that's saturated for muts and recombs
-        ts = msprime.sim_ancestry(
-            10, sequence_length=10, recombination_rate=10, random_seed=1
-        )
-        assert ts.num_trees == 10
-        ts = msprime.sim_mutations(ts, rate=1, random_seed=1)
-        assert ts.num_sites == 10
-        assert ts.num_mutations > 10
-        self.check_double_mirror(ts)
 
 
 class TestCheckSeedGroups:
@@ -2748,7 +2661,6 @@ class TestMatchingDetails:
         ("strain", "parent"), [("SRR11597207", 34), ("ERR4205570", 47)]
     )
     @pytest.mark.parametrize("num_mismatches", [2, 3, 4])
-    @pytest.mark.parametrize("direction", ["forward", "reverse"])
     @pytest.mark.parametrize("drop_vestigial", [False, True])
     def test_exact_matches(
         self,
@@ -2758,7 +2670,6 @@ class TestMatchingDetails:
         strain,
         parent,
         num_mismatches,
-        direction,
         drop_vestigial,
     ):
         ts = fx_ts_map["2020-02-10"]
@@ -2772,11 +2683,9 @@ class TestMatchingDetails:
             ts_path,
             [strain],
             num_mismatches=num_mismatches,
-            direction=direction,
         )
         assert len(runs) == 1
         assert runs[0].num_mismatches == num_mismatches
-        assert runs[0].direction == direction
         s = runs[0].match
         assert len(s.mutations) == 0
         assert len(s.path) == 1
@@ -2808,7 +2717,6 @@ class TestMatchingDetails:
         )
         assert len(runs) == 1
         assert runs[0].num_mismatches == num_mismatches
-        assert runs[0].direction == "forward"
         s = runs[0].match
         assert len(s.mutations) == 1
         assert s.mutations[0].site_position == position
@@ -2833,7 +2741,6 @@ class TestMatchingDetails:
         )
         assert len(runs) == 1
         assert runs[0].num_mismatches == num_mismatches
-        assert runs[0].direction == "forward"
         s = runs[0].match
         assert len(s.path) == 1
         assert s.path[0].parent == 1
@@ -2868,25 +2775,12 @@ class TestMatchingDetails:
 
 
 class TestRunHmm:
-    @pytest.mark.parametrize("direction", ["F", "R", "forwards", "backwards", "", None])
-    def test_bad_direction(self, fx_dataset, fx_ts_map, direction):
-        strain = "SRR11597164"
-        ts = fx_ts_map["2020-02-01"]
-        with pytest.raises(ValueError, match="Direction must be one of"):
-            si.run_hmm(
-                fx_dataset.path,
-                ts.path,
-                [strain],
-                direction=direction,
-                num_mismatches=3,
-            )
-
     def test_no_strains(self, fx_dataset, fx_ts_map):
         ts = fx_ts_map["2020-02-01"]
         assert len(si.run_hmm(fx_dataset.path, ts.path, [], num_mismatches=3)) == 0
 
 
-class TestCharacteriseRecombinants:
+class TestBreakpointIntervals:
     def test_example_1(self, fx_ts_map):
         ts, s = recombinant_example_1(fx_ts_map)
 
@@ -2910,26 +2804,7 @@ class TestCharacteriseRecombinants:
         assert m.path[1].parent == right_parent
         assert m.path[1].left == interval_right
         assert m.path[1].right == ts.sequence_length
-
-        si.characterise_recombinants(ts, [s])
         assert s.breakpoint_intervals == [(interval_left, interval_right)]
-
-        si.match_tsls(
-            samples=[s],
-            ts=ts,
-            num_mismatches=2,
-            mismatch_threshold=10,
-            mirror_coordinates=True,
-        )
-        m = s.hmm_match
-        assert len(m.mutations) == 0
-        assert len(m.path) == 2
-        assert m.path[0].parent == left_parent
-        assert m.path[0].left == 0
-        assert m.path[0].right == interval_left
-        assert m.path[1].parent == right_parent
-        assert m.path[1].left == interval_left
-        assert m.path[1].right == ts.sequence_length
 
     def test_example_3(self, fx_recombinant_example_3):
         ts = fx_recombinant_example_3
@@ -2940,7 +2815,6 @@ class TestCharacteriseRecombinants:
         tables = ts.dump_tables()
         keep_edges = ts.edges_child < u
         tables.edges.keep_rows(keep_edges)
-        keep_nodes = np.ones(ts.num_nodes, dtype=bool)
         tables.nodes[u] = tables.nodes[u].replace(flags=0)
         tables.sort()
         base_ts = tables.tree_sequence()
@@ -2951,55 +2825,106 @@ class TestCharacteriseRecombinants:
             ts=base_ts,
             num_mismatches=2,
             mismatch_threshold=10,
-            mirror_coordinates=False,
         )
-        si.characterise_recombinants(ts, [s])
         m = s.hmm_match
         assert m.parents == [53, 54, 55]
         assert m.breakpoints == [0, 15001, 29825, 29904]
         assert s.breakpoint_intervals == [(114, 15001), (15010, 29825)]
-        # Verify that these breakpoints correspond to the reverse-direction HMM
+
+    def test_no_recombination(self, fx_ts_map):
+        ts, s = recombinant_example_1(fx_ts_map)
+        s.breakpoint_intervals = [(1, 2)]
         si.match_tsls(
             samples=[s],
-            ts=base_ts,
-            num_mismatches=2,
-            mismatch_threshold=10,
-            mirror_coordinates=True,
+            ts=ts,
+            num_mismatches=si.NO_RECOMBINATION_NUM_MISMATCHES,
+            mismatch_threshold=100,
         )
-        m = s.hmm_match
-        assert m.parents == [53, 54, 55]
-        assert m.breakpoints == [0, 114, 15010, 29904]
+        assert len(s.hmm_match.path) == 1
+        assert s.breakpoint_intervals == []
 
-    def test_example_3_way_same_parent(self, fx_recombinant_example_3):
+    def mosaics(self, ts, num, seed, *, noisy):
+        """
+        Return haplotypes that copy two or three nodes of the tree sequence
+        in turn, where the nodes either side of each breakpoint differ at 4
+        or more sites of both of their segments, so that the match is likely
+        to be a recombinant. If noisy, they also have some mutations,
+        deletions and missing data.
+        """
+        rng = np.random.default_rng(seed)
+        nodes = np.unique(ts.edges_child)
+        H = np.array(si.node_haplotypes(ts, list(nodes)), dtype=np.int8)
+        haplotypes = []
+        while len(haplotypes) < num:
+            k = rng.integers(2, 4)
+            rows = rng.choice(len(nodes), size=k, replace=False)
+            breakpoints = np.sort(
+                rng.choice(np.arange(1, ts.num_sites), size=k - 1, replace=False)
+            )
+            bounds = [0, *breakpoints, ts.num_sites]
+            differ = H[rows[:-1]] != H[rows[1:]]
+            if any(
+                np.sum(differ[j, bounds[j] : bounds[j + 1]]) < 4
+                or np.sum(differ[j, bounds[j + 1] : bounds[j + 2]]) < 4
+                for j in range(k - 1)
+            ):
+                continue
+            h = H[rows[0]].copy()
+            for row, breakpoint in zip(rows[1:], breakpoints):
+                h[breakpoint:] = H[row, breakpoint:]
+            if noisy:
+                sites = rng.choice(ts.num_sites, size=rng.integers(0, 4))
+                h[sites] = rng.integers(0, 5, size=len(sites))
+                h[rng.random(ts.num_sites) < rng.choice([0.01, 0.2])] = si.MISSING
+            haplotypes.append(h)
+        return haplotypes
+
+    @pytest.mark.parametrize("deletions_as_missing", [False, True])
+    @pytest.mark.parametrize("noisy", [False, True])
+    def test_mosaics(self, fx_recombinant_example_3, deletions_as_missing, noisy):
+        # Compare the intervals with two other ways of computing them: by
+        # moving each breakpoint for as long as the number of mismatches
+        # stays the same, which is always the same; and from the sites at
+        # which the parents differ, as sc2ts did before tsls returned the
+        # intervals, which is the same unless the haplotype is missing or
+        # mismatches both parents at one of those sites.
         ts = fx_recombinant_example_3
-        strains = ts.metadata["sc2ts"]["samples_strain"]
-        assert strains[-1].startswith("recomb")
-        u = ts.samples()[-1]
-        h = ts.genotype_matrix(samples=[u], alleles=tuple(sc2ts.IUPAC_ALLELES)).T[0]
-        tables = ts.dump_tables()
-        keep_edges = ts.edges_child < u
-        tables.edges.keep_rows(keep_edges)
-        keep_nodes = np.ones(ts.num_nodes, dtype=bool)
-        tables.nodes[u] = tables.nodes[u].replace(flags=0)
-        tables.sort()
-        base_ts = tables.tree_sequence()
-
-        s = si.Sample("3way", "2020-02-14", haplotype=h.astype(np.int8))
+        haplotypes = self.mosaics(ts, 25, seed=7 + noisy, noisy=noisy)
+        samples = [
+            si.Sample(f"mosaic{j}", "2020-03-03", haplotype=h)
+            for j, h in enumerate(haplotypes)
+        ]
         si.match_tsls(
-            samples=[s],
-            ts=base_ts,
-            num_mismatches=2,
-            mismatch_threshold=10,
-            mirror_coordinates=False,
+            samples,
+            ts,
+            num_mismatches=3,
+            mismatch_threshold=30,
+            deletions_as_missing=deletions_as_missing,
         )
-        # Force back to the same parent so we can check that we're robust to
-        # same parent
-        s.hmm_match.path[0] = dataclasses.replace(s.hmm_match.path[0], parent=55)
-        si.characterise_recombinants(ts, [s])
-
-        m = s.hmm_match
-        assert m.parents == [55, 54, 55]
-        assert m.breakpoints == [0, 15001, 29825, 29904]
+        num_breakpoints = 0
+        num_exact = 0
+        for sample in samples:
+            path = sample.hmm_match.path
+            h = sample.haplotype.copy()
+            if deletions_as_missing:
+                h[h == si.DELETION] = si.MISSING
+            intervals = sample.breakpoint_intervals
+            assert len(intervals) == len(path) - 1
+            assert intervals == util.equal_cost_intervals(ts, h, path)
+            parents_differ = util.parents_differ_intervals(ts, path)
+            # When the haplotype has the allele of the parent it copies at
+            # every site, the two are the same
+            exact = len(sample.hmm_match.mutations) == 0 and np.all(h != si.MISSING)
+            if exact:
+                assert intervals == parents_differ
+                num_exact += len(intervals)
+            for j, (left, right) in enumerate(intervals):
+                assert left <= parents_differ[j][0] <= path[j].right
+                assert path[j].right <= parents_differ[j][1] <= right
+                num_breakpoints += 1
+        assert num_breakpoints >= 10
+        if not noisy and not deletions_as_missing:
+            assert num_exact >= 10
 
 
 class TestExtractHaplotypes:

@@ -247,30 +247,6 @@ class MatchDb:
         print(df)
 
 
-def mirror(x, L):
-    return L - x
-
-
-def mirror_ts_coordinates(ts):
-    """
-    Returns a copy of the specified tree sequence in which all
-    coordinates x are transformed into L - x.
-
-    Makes a bunch of simplifying assumptions.
-    """
-    assert ts.num_migrations == 0
-    assert ts.discrete_genome
-    L = ts.sequence_length
-    tables = ts.dump_tables()
-    left = tables.edges.left
-    right = tables.edges.right
-    tables.edges.left = mirror(right, L)
-    tables.edges.right = mirror(left, L)
-    tables.sites.position = mirror(tables.sites.position, L - 1)
-    tables.sort()
-    return tables.tree_sequence()
-
-
 def initial_ts(
     *, reference_sequence, reference_id, reference_date, problematic_sites=None
 ):
@@ -784,7 +760,6 @@ def _extend(
             memory_limit=memory_limit,
         )
         characterise_match_mutations(base_ts, samples)
-        characterise_recombinants(base_ts, samples)
 
         match_db.add(samples, date, show_progress)
 
@@ -1488,7 +1463,6 @@ def add_seed_groups(
         num_threads=num_threads,
         memory_limit=memory_limit,
     )
-    characterise_recombinants(base_ts, roots)
 
     num_samples = 0
     for group in seed_groups:
@@ -1658,27 +1632,31 @@ def check_vestigial_root(ts):
         )
 
 
-def copy_node1_for_node0(left, right, parent):
+def copy_node1_for_node0(left, right, parent, left_min, left_max):
     """
-    Return the copying path (left, right, parent), in right-to-left order
-    as tsls returns it, with node 1 copied wherever node 0 is, merging
-    adjacent segments that then have the same parent.
+    Return the copying path (left, right, parent, left_min, left_max), in
+    right-to-left order as tsls returns it, with node 1 copied wherever
+    node 0 is, merging adjacent segments that then have the same parent.
+    left_min and left_max are the range of each segment's left end.
     """
     parent = np.where(parent == 0, 1, parent)
     is_run_start = np.ones(len(parent), dtype=bool)
     is_run_start[1:] = parent[1:] != parent[:-1]
     is_run_end = np.ones(len(parent), dtype=bool)
     is_run_end[:-1] = parent[:-1] != parent[1:]
-    return left[is_run_end], right[is_run_start], parent[is_run_start]
+    return (
+        left[is_run_end],
+        right[is_run_start],
+        parent[is_run_start],
+        left_min[is_run_end],
+        left_max[is_run_end],
+    )
 
 
-def make_hmm_index(ts, mirror_coordinates=False):
+def make_hmm_index(ts):
     """
-    Return the tsls.Index to match against the specified tree sequence,
-    with its coordinates mirrored if specified.
+    Return the tsls.Index to match against the specified tree sequence.
     """
-    if mirror_coordinates:
-        ts = mirror_ts_coordinates(ts)
     ts = tree_ops.insert_vestigial_root_edge(ts)
     check_vestigial_root(ts)
     return tsls.Index(ts, alleles=HMM_ALLELES)
@@ -1708,29 +1686,36 @@ def cost_threshold(max_cost, num_mismatches, mismatch, recombination, num_nodes)
     return min(thresholds)
 
 
-def run_match(hmm, work):
+def run_match(viterbi, work):
     """
-    Match the haplotype of the specified MatchWork with the tsls.Hmm, and
-    return the work and its HmmMatch. A tsls.MatchingManager calls this in
-    its worker threads.
+    Match the haplotype of the specified MatchWork with the tsls.Viterbi,
+    and return the work, its HmmMatch and the intervals of the breakpoints
+    of the path (see breakpoint_intervals). A tsls.ViterbiManager calls
+    this in its worker threads.
     """
     h = work.haplotype
     is_missing = h == MISSING
 
     before = time.thread_time()
-    match = hmm.viterbi(
+    match = viterbi.run(
         h,
         work.recombination,
         work.mismatch,
         prune_threshold=work.prune_threshold,
     )
     duration = time.thread_time() - before
-    match_path = copy_node1_for_node0(match.left, match.right, match.parent)
+    *match_path, left_min, left_max = copy_node1_for_node0(
+        match.left, match.right, match.parent, match.left_min, match.left_max
+    )
     m = match.matched_haplotype
+    sites_position = viterbi.index.ts.sites_position
 
     path = []
     for left, right, parent in zip(*match_path):
         path.append(PathSegment(int(left), int(right), int(parent)))
+    # tsls returns the path right-to-left
+    path = path[::-1]
+    intervals = breakpoint_intervals(left_min, left_max, sites_position)
     mutations = []
     # Mask out the imputed sites
     m[is_missing] = MISSING
@@ -1740,13 +1725,14 @@ def run_match(hmm, work):
         mutations.append(
             MatchMutation(
                 site_id=int(site_id),
+                site_position=int(sites_position[site_id]),
                 derived_state=derived_state,
                 inherited_state=inherited_state,
             )
         )
 
-    path_len = len(match_path[0])
-    num_muts = np.sum(m != h)
+    path_len = len(path)
+    num_muts = len(mutations)
     likelihood = work.rho ** (path_len - 1) * work.mu**num_muts
     cost = work.num_mismatches * (path_len - 1) + num_muts
     hmm_match = HmmMatch(path, mutations, likelihood=likelihood, cost=cost)
@@ -1755,10 +1741,35 @@ def run_match(hmm, work):
         f"Found path len={path_len} and muts={num_muts} L={likelihood:.2g} "
         f"(prune_threshold={work.prune_threshold:.2g}) "
         f"for {work.strain} in {duration:.3f}s "
-        f"mean_tb_size={match.mean_traceback_size:.1f} "
-        f"match_mem={humanize.naturalsize(hmm.total_memory, binary=True)}"
+        f"mean_tb_size={match.stats.mean_traceback_size:.1f} "
+        f"match_mem={humanize.naturalsize(viterbi.total_memory, binary=True)}"
     )
-    return work, hmm_match
+    return work, hmm_match, intervals
+
+
+def breakpoint_intervals(left_min, left_max, sites_position):
+    """
+    Return the interval (left, right) of each breakpoint of a copying path,
+    in left-to-right order: the breakpoint can be at any position from left
+    to right with the same likelihood, with the rest of the path as it is.
+
+    left_min and left_max are the first and last positions that the left
+    end of each segment can have, as tsls returns them for a tree sequence
+    with the specified site positions: they are positions of sites, with
+    the segments in right-to-left order. The sites before a breakpoint are
+    copied from the parent on its left, so the interval is from one past
+    the last site that must be copied from that parent to the first site
+    that must be copied from the parent on the right. This is the range
+    that tsls gives by likelihood: a site at which the haplotype is
+    missing, or has an allele that neither parent has, can be copied from
+    either.
+    """
+    # The last segment listed starts the path, so its left end is not a
+    # breakpoint
+    first_site = np.searchsorted(sites_position, left_min[:-1])
+    left = sites_position[first_site - 1] + 1
+    intervals = [(int(a), int(b)) for a, b in zip(left, left_max[:-1])]
+    return intervals[::-1]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1791,14 +1802,14 @@ def match_tsls(
     show_progress=False,
     progress_title=None,
     progress_phase=None,
-    mirror_coordinates=False,
 ):
     """
     Match the specified samples against the tree sequence with the tsls
-    HMM, setting their hmm_match. A recombination costs num_mismatches
-    mismatches. If mismatch_threshold is specified, the match is guaranteed
-    to be optimal if it costs at most mismatch_threshold. Otherwise, each
-    sample's current hmm_match bounds the cost, and the match is optimal.
+    HMM, setting their hmm_match and breakpoint_intervals. A recombination
+    costs num_mismatches mismatches. If mismatch_threshold is specified, the
+    match is guaranteed to be optimal if it costs at most mismatch_threshold.
+    Otherwise, each sample's current hmm_match bounds the cost, and the
+    match is optimal.
     """
     num_alleles = 4 if deletions_as_missing else 5
     mu, rho = solve_num_mismatches(num_mismatches, num_alleles)
@@ -1806,7 +1817,7 @@ def match_tsls(
     # Detach any future (negative-time) nodes so that samples can't copy from
     # them. Node IDs are preserved, so the returned match paths stay valid.
     ts = tree_ops.detach_future_nodes(ts)
-    index = make_hmm_index(ts, mirror_coordinates)
+    index = make_hmm_index(ts)
 
     # tsls divides the recombination probability between the nodes, and
     # sc2ts's rho is the odds of switching to a given node.
@@ -1820,8 +1831,6 @@ def match_tsls(
     work = []
     for sample in samples:
         h = sample.haplotype.copy()
-        if mirror_coordinates:
-            h = h[::-1]
         if deletions_as_missing:
             h[h == DELETION] = MISSING
         if mismatch_threshold is not None:
@@ -1849,7 +1858,7 @@ def match_tsls(
         num_threads = os.cpu_count()
     logger.debug(f"Running {len(work)} matches with {num_threads} threads")
     results = {}
-    with tsls.MatchingManager(
+    with tsls.ViterbiManager(
         index,
         num_threads=num_threads,
         memory_limit=memory_limit if memory_limit > 0 else None,
@@ -1861,14 +1870,11 @@ def match_tsls(
             show_progress,
             total=len(work),
         )
-        for match_work, hmm_match in bar:
-            results[match_work.strain] = hmm_match
+        for match_work, hmm_match, intervals in bar:
+            results[match_work.strain] = hmm_match, intervals
 
     for sample in samples:
-        raw_hmm_match = results[sample.strain]
-        sample.hmm_match = raw_hmm_match.translate_coordinates(
-            mirror_coordinates, ts.sites_position, ts.sequence_length
-        )
+        sample.hmm_match, sample.breakpoint_intervals = results[sample.strain]
         logger.debug(
             f"HMM@T={mismatch_threshold}: {sample.strain} {sample.pango} "
             f"hmm_cost={sample.hmm_match.cost} match={sample.hmm_match.summary()}"
@@ -1964,46 +1970,6 @@ class HmmMatch:
 
     def mutation_summary(self):
         return "[" + ", ".join(str(mutation) for mutation in self.mutations) + "]"
-
-    def translate_coordinates(self, mirror_coordinates, sites_position, L):
-        """
-        Return a copy of this HmmMatch, with the path and mutations as tsls
-        returns them for the tree sequence with the specified site positions
-        and sequence length L (mirrored if mirror_coordinates is True), in
-        the coordinates of the tree sequence and in left-to-right order.
-        """
-        path = []
-        for seg in self.path:
-            if mirror_coordinates:
-                left_pos = int(mirror(seg.right, L))
-                right_pos = int(mirror(seg.left, L))
-            else:
-                left_pos = int(seg.left)
-                right_pos = int(seg.right)
-            path.append(PathSegment(left_pos, right_pos, int(seg.parent)))
-
-        if not mirror_coordinates:
-            # tsls returns the path right-to-left, which we reverse
-            # if matching forwards
-            path = path[::-1]
-
-        num_sites = len(sites_position)
-        mutations = []
-        for mut in self.mutations:
-            site_id = mut.site_id
-            if mirror_coordinates:
-                site_id = mirror(mut.site_id, num_sites - 1)
-            mutations.append(
-                MatchMutation(
-                    site_id=int(site_id),
-                    site_position=int(sites_position[site_id]),
-                    derived_state=mut.derived_state,
-                    inherited_state=mut.inherited_state,
-                )
-            )
-        if mirror_coordinates:
-            mutations = mutations[::-1]
-        return HmmMatch(path, mutations, self.likelihood, int(self.cost))
 
 
 def characterise_match_mutations(ts, samples):
@@ -2112,43 +2078,6 @@ def reference_haplotype(ts):
     ancestral state of each site, in the ``core.IUPAC_ALLELES`` encoding.
     """
     return jit.encode_alleles(np.asarray(ts.sites_ancestral_state, dtype="U1"))
-
-
-def characterise_recombinants(ts, samples):
-    """
-    Update the metadata for any recombinants to add interval information to the metadata.
-    """
-    recombinants = [s for s in samples if s.is_recombinant]
-    if len(recombinants) == 0:
-        return
-    logger.info(f"Characterising {len(recombinants)} recombinants")
-
-    # NOTE: could make this more efficient by doing one call to genotype_matrix,
-    # but recombinants are rare so let's keep this simple
-    for s in recombinants:
-        parents = [seg.parent for seg in s.hmm_match.path]
-        H = extract_haplotypes(ts, parents)
-        breakpoint_intervals = []
-        for j in range(len(parents) - 1):
-            parents_differ = np.where(H[j] != H[j + 1])[0]
-            pos = ts.sites_position[parents_differ].astype(int)
-            # The breakpoint can be anywhere between the sites at which the
-            # parents differ on either side of it with the same likelihood,
-            # and the HMM doesn't specify which of these it returns. If the
-            # parents don't differ on one side, the interval extends to the
-            # end of the parent's segment.
-            breakpoint = s.hmm_match.path[j].right
-            right_index = np.searchsorted(pos, breakpoint)
-            if right_index > 0:
-                left = pos[right_index - 1] + 1
-            else:
-                left = s.hmm_match.path[j].left
-            if right_index < len(pos):
-                right = pos[right_index]
-            else:
-                right = s.hmm_match.path[j + 1].right
-            breakpoint_intervals.append((int(left), int(right)))
-        s.breakpoint_intervals = breakpoint_intervals
 
 
 def attach_tree(
@@ -2310,7 +2239,6 @@ def add_root_edge(ts, flags=0):
 class HmmRun:
     strain: str
     num_mismatches: int
-    direction: str
     match: HmmMatch
 
     def asdict(self):
@@ -2328,7 +2256,6 @@ def run_hmm(
     strains,
     *,
     num_mismatches,
-    direction="forward",
     mismatch_threshold=None,
     deletions_as_missing=None,
     num_threads=0,
@@ -2338,10 +2265,6 @@ def run_hmm(
         deletions_as_missing = False
     if mismatch_threshold is None:
         mismatch_threshold = 100
-
-    directions = ["forward", "reverse"]
-    if direction not in directions:
-        raise ValueError(f"Direction must be one of {directions}")
 
     ds = _dataset.Dataset(dataset_path)
     ts = tszip.load(ts_path)
@@ -2363,7 +2286,6 @@ def run_hmm(
         show_progress=show_progress,
         progress_title=progress_title,
         progress_phase="HMM",
-        mirror_coordinates=direction == "reverse",
     )
     characterise_match_mutations(ts, samples)
     ret = []
@@ -2372,7 +2294,6 @@ def run_hmm(
             HmmRun(
                 strain=sample.strain,
                 num_mismatches=num_mismatches,
-                direction=direction,
                 match=sample.hmm_match,
             )
         )

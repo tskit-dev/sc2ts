@@ -42,11 +42,11 @@ def other_allele(state):
     return "A" if state != "A" else "C"
 
 
-def panel_ts(num_b_mutations):
+def panel_ts(num_b_mutations, b_start=PANEL_LEFT):
     """
     The reference (node 1) with two children: A (node 2), with a mutation at
     each of the first PANEL_LEFT sites, and B (node 3), with mutations at
-    num_b_mutations sites after them.
+    num_b_mutations sites from site b_start.
     """
     ts = reference_ts()
     tables = ts.dump_tables()
@@ -57,7 +57,7 @@ def panel_ts(num_b_mutations):
     for site in range(PANEL_LEFT):
         state = other_allele(ts.site(site).ancestral_state)
         tables.mutations.add_row(site=site, node=a, derived_state=state)
-    for site in range(PANEL_LEFT, PANEL_LEFT + num_b_mutations):
+    for site in range(b_start, b_start + num_b_mutations):
         state = other_allele(ts.site(site).ancestral_state)
         tables.mutations.add_row(site=site, node=b, derived_state=state)
     tables.sort()
@@ -85,17 +85,36 @@ def hmm_parameters(ts, num_mismatches, deletions_as_missing=False):
     return float(recombination), float(mismatch)
 
 
+def viterbi_path(
+    ts, h, num_mismatches=3, deletions_as_missing=False, prune_threshold=None
+):
+    """
+    Run tsls as match_tsls does, returning the tsls.Path, which lists the
+    segments of the path in right-to-left order.
+    """
+    index = si.make_hmm_index(ts)
+    recombination, mismatch = hmm_parameters(ts, num_mismatches, deletions_as_missing)
+    h = np.asarray(h, dtype=np.int8)
+    return tsls.Viterbi(index).run(
+        h, recombination, mismatch, prune_threshold=prune_threshold
+    )
+
+
 def viterbi(ts, h, num_mismatches=3, deletions_as_missing=False, prune_threshold=None):
     """
     Run tsls as match_tsls does, returning (left, right, parent, match), with
     the path in right-to-left order.
     """
-    index = si.make_hmm_index(ts)
-    recombination, mismatch = hmm_parameters(ts, num_mismatches, deletions_as_missing)
-    hmm = tsls.Hmm(index)
-    h = np.asarray(h, dtype=np.int8)
-    match = hmm.viterbi(h, recombination, mismatch, prune_threshold=prune_threshold)
-    return match.left, match.right, match.parent, match.matched_haplotype
+    path = viterbi_path(ts, h, num_mismatches, deletions_as_missing, prune_threshold)
+    return path.left, path.right, path.parent, path.matched_haplotype
+
+
+def copy_node1_for_node0(left, right, parent):
+    """
+    The (left, right, parent) of the path with node 1 copied wherever node 0
+    is, as match_tsls makes it.
+    """
+    return si.copy_node1_for_node0(left, right, parent, left, left)[:3]
 
 
 def path_cost(h, parent, match, num_mismatches):
@@ -116,7 +135,7 @@ class TestAlleles:
         for u in [1, 2, 3]:
             h = node_haplotype(ts, u)
             left, right, parent, match = viterbi(ts, h)
-            _, _, parent = si.copy_node1_for_node0(left, right, parent)
+            _, _, parent = copy_node1_for_node0(left, right, parent)
             assert list(parent) == [u]
             np.testing.assert_array_equal(match, h)
 
@@ -157,10 +176,10 @@ class TestVestigialRoot:
         # copying node 1 where tsls copies node 0 is exact.
         index = si.make_hmm_index(ts)
         recombination, mismatch = hmm_parameters(ts, 3)
-        hmm = tsls.Hmm(index)
+        viterbi = tsls.Viterbi(index)
         h = node_haplotype(ts, 1)
         h[5] = si.DELETION
-        matrix = hmm.viterbi_matrix(h, recombination, mismatch).matrix
+        matrix = viterbi.run_matrix(h, recombination, mismatch).matrix
         V = matrix.decode([0, 1])
         np.testing.assert_array_equal(V[:, 0], V[:, 1])
 
@@ -171,14 +190,34 @@ class TestVestigialRoot:
         h[2] = si.DELETION
         _, _, parent, _ = viterbi(ts, h)
         assert set(parent) <= {0, 1}
-        left, right, parent = si.copy_node1_for_node0(
+        left, right, parent, left_min, left_max = si.copy_node1_for_node0(
             np.array([30.0, 10.0, 0.0]),
             np.array([40.0, 30.0, 10.0]),
             np.array([1, 0, 1], dtype=np.int32),
+            np.array([25.0, 10.0, 0.0]),
+            np.array([30.0, 12.0, 0.0]),
         )
         assert list(parent) == [1]
         assert list(left) == [0]
         assert list(right) == [40]
+        assert list(left_min) == [0]
+        assert list(left_max) == [0]
+
+    def test_copy_node1_for_node0_keeps_breakpoint_ranges(self):
+        # Segments that are merged keep the range of the breakpoint at the
+        # left end of the merged segment.
+        left, right, parent, left_min, left_max = si.copy_node1_for_node0(
+            np.array([30.0, 20.0, 10.0, 0.0]),
+            np.array([40.0, 30.0, 20.0, 10.0]),
+            np.array([1, 0, 2, 0], dtype=np.int32),
+            np.array([25.0, 15.0, 10.0, 0.0]),
+            np.array([30.0, 22.0, 12.0, 0.0]),
+        )
+        assert list(parent) == [1, 2, 1]
+        assert list(left) == [20, 10, 0]
+        assert list(right) == [40, 20, 10]
+        assert list(left_min) == [15, 10, 0]
+        assert list(left_max) == [22, 12, 0]
 
     def test_mutation_on_reference(self):
         tables = reference_ts().dump_tables()
@@ -252,20 +291,13 @@ class TestCostModel:
             assert list(parent) == [2]
             assert np.sum(match != h) == j
 
-    @pytest.mark.parametrize("mirror", [False, True])
     @pytest.mark.parametrize("delta", [-1, 0, 1])
-    def test_match_tsls(self, delta, mirror):
+    def test_match_tsls(self, delta):
         k = 3
         j = k + delta
         ts = panel_ts(j)
         sample = si.Sample("test", "2020-01-01", haplotype=self.query(ts))
-        si.match_tsls(
-            [sample],
-            ts,
-            num_mismatches=k,
-            mismatch_threshold=20,
-            mirror_coordinates=mirror,
-        )
+        si.match_tsls([sample], ts, num_mismatches=k, mismatch_threshold=20)
         match = sample.hmm_match
         if j >= k:
             assert match.parents == [2, 3]
@@ -365,9 +397,10 @@ class TestThreads:
     @pytest.mark.parametrize("num_threads", [-1, 0, 1, 4])
     @pytest.mark.parametrize("memory_limit", [-1, 0, 1, 2**40])
     def test_match_tsls(self, num_threads, memory_limit):
-        # match_tsls runs the matches in a tsls.MatchingManager, which keeps
-        # an Hmm for each thread. The matches are the same as with a new Hmm
-        # for each, whatever the number of threads and the memory limit.
+        # match_tsls runs the matches in a tsls.ViterbiManager, which keeps
+        # a Viterbi for each thread. The matches are the same as with a new
+        # Viterbi for each, whatever the number of threads and the memory
+        # limit.
         k = 3
         ts = panel_ts(5)
         rng = np.random.default_rng(1)
@@ -388,7 +421,7 @@ class TestThreads:
         for sample in samples:
             h = sample.haplotype
             left, right, parent, match = viterbi(ts, h, k, prune_threshold=threshold)
-            left, right, parent = si.copy_node1_for_node0(left, right, parent)
+            left, right, parent = copy_node1_for_node0(left, right, parent)
             hmm_match = sample.hmm_match
             assert hmm_match.parents == list(parent[::-1])
             assert [seg.left for seg in hmm_match.path] == list(left[::-1])
@@ -396,6 +429,10 @@ class TestThreads:
             assert hmm_match.cost == path_cost(h, parent, match, k)
             sites = [mutation.site_id for mutation in hmm_match.mutations]
             assert sites == list(np.where(match != h)[0])
+            assert len(sample.breakpoint_intervals) == len(parent) - 1
+            assert sample.breakpoint_intervals == util.equal_cost_intervals(
+                ts, h, hmm_match.path
+            )
 
     def test_shared_index(self):
         ts = panel_ts(5)
@@ -406,10 +443,17 @@ class TestThreads:
         H = rng.integers(0, 5, size=(40, m)).astype(np.int8)
 
         def run(h):
-            hmm = tsls.Hmm(index)
-            match = hmm.viterbi(h, np.full(m, recombination), np.full(m, mismatch))
-            assert hmm.total_memory > 0
-            arrays = [match.left, match.right, match.parent, match.matched_haplotype]
+            viterbi = tsls.Viterbi(index)
+            path = viterbi.run(h, np.full(m, recombination), np.full(m, mismatch))
+            assert viterbi.total_memory > 0
+            arrays = [
+                path.left,
+                path.right,
+                path.parent,
+                path.left_min,
+                path.left_max,
+                path.matched_haplotype,
+            ]
             return [array.tolist() for array in arrays]
 
         serial = [run(h) for h in H]
@@ -417,3 +461,179 @@ class TestThreads:
             threaded = list(executor.map(run, H))
         assert serial == threaded
         assert serial == [run(h) for h in H]
+
+
+class TestBreakpointRanges:
+    """
+    tsls gives the range of site positions that each breakpoint of the path
+    can have with the same likelihood (left_min and left_max), from which
+    match_tsls makes the breakpoint_intervals of a sample.
+
+    A has mutations at the first PANEL_LEFT sites and B at the 5 sites from
+    B_START, and the query is A on the left and B on the right. A and B are
+    the same at the sites between, so the switch can be at any of them, or
+    at B_START.
+    """
+
+    B_START = PANEL_LEFT + 4
+
+    def panel(self):
+        return panel_ts(5, b_start=self.B_START)
+
+    def query(self, ts):
+        h = node_haplotype(ts, 2)
+        h[PANEL_LEFT:] = node_haplotype(ts, 3)[PANEL_LEFT:]
+        return h
+
+    def third_allele(self, ts, site):
+        # An allele that neither A nor B has at the site
+        ancestral_state = ts.site(site).ancestral_state
+        states = {ancestral_state, other_allele(ancestral_state)}
+        return min(j for j, a in enumerate(si.HMM_ALLELES) if a not in states)
+
+    def match_tsls(self, ts, h, **kwargs):
+        sample = si.Sample("test", "2020-01-01", haplotype=h)
+        si.match_tsls([sample], ts, num_mismatches=3, mismatch_threshold=20, **kwargs)
+        return sample
+
+    def test_range(self):
+        ts = self.panel()
+        position = ts.sites_position
+        path = viterbi_path(ts, self.query(ts))
+        assert list(path.parent) == [3, 2]
+        assert path.left_min[0] == position[PANEL_LEFT]
+        assert path.left_max[0] == position[self.B_START]
+        assert path.left_min[0] <= path.left[0] <= path.left_max[0]
+        # The last segment listed starts the path, and has no breakpoint
+        assert path.left_min[1] == path.left_max[1] == path.left[1] == 0
+
+    def test_ranges_are_site_positions(self):
+        ts = self.panel().delete_sites([PANEL_LEFT, self.B_START - 1])
+        position = ts.sites_position
+        path = viterbi_path(ts, self.query(ts))
+        assert list(path.parent) == [3, 2]
+        assert path.left_min[0] == position[PANEL_LEFT]
+        assert path.left_min[0] > position[PANEL_LEFT - 1] + 1
+        assert path.left_max[0] == position[self.B_START - 2]
+
+    @pytest.mark.parametrize("missing", [True, False])
+    def test_range_is_by_likelihood(self, missing):
+        # A and B differ at the last of A's sites and at the first of B's.
+        # Where the query is missing or has an allele that neither has,
+        # the switch can be on either side of the site with the same
+        # likelihood, so the range goes on to the next site that they
+        # differ at.
+        ts = self.panel()
+        position = ts.sites_position
+        h = self.query(ts)
+        for site in [PANEL_LEFT - 1, self.B_START]:
+            h[site] = si.MISSING if missing else self.third_allele(ts, site)
+        path = viterbi_path(ts, h)
+        assert list(path.parent) == [3, 2]
+        assert path.left_min[0] == position[PANEL_LEFT - 1]
+        assert path.left_max[0] == position[self.B_START + 1]
+
+    def test_match_tsls(self):
+        ts = self.panel()
+        position = ts.sites_position.astype(int)
+        h = self.query(ts)
+        sample = self.match_tsls(ts, h)
+        path = sample.hmm_match.path
+        assert sample.hmm_match.parents == [2, 3]
+        # One past the last site that must be copied from A, to the first
+        # site that must be copied from B
+        interval = (position[PANEL_LEFT - 1] + 1, position[self.B_START])
+        assert sample.breakpoint_intervals == [interval]
+        assert interval[0] <= path[0].right <= interval[1]
+        assert sample.breakpoint_intervals == util.parents_differ_intervals(ts, path)
+        assert sample.breakpoint_intervals == util.equal_cost_intervals(ts, h, path)
+
+    @pytest.mark.parametrize("missing", [True, False])
+    def test_match_tsls_by_likelihood(self, missing):
+        ts = self.panel()
+        position = ts.sites_position.astype(int)
+        h = self.query(ts)
+        for site in [PANEL_LEFT - 1, self.B_START]:
+            h[site] = si.MISSING if missing else self.third_allele(ts, site)
+        sample = self.match_tsls(ts, h)
+        path = sample.hmm_match.path
+        assert sample.hmm_match.parents == [2, 3]
+        interval = (position[PANEL_LEFT - 2] + 1, position[self.B_START + 1])
+        assert sample.breakpoint_intervals == [interval]
+        assert sample.breakpoint_intervals == util.equal_cost_intervals(ts, h, path)
+        # The interval between the sites at which the parents differ is
+        # within it
+        ((left, right),) = util.parents_differ_intervals(ts, path)
+        assert interval[0] <= left <= right <= interval[1]
+        assert (left, right) != interval
+
+    def test_match_tsls_deletion_as_missing(self):
+        ts = self.panel()
+        position = ts.sites_position.astype(int)
+        h = self.query(ts)
+        # Neither A nor B has the deletion, so the switch can be on either
+        # side of it, whether it is a mismatch with both or missing.
+        h[PANEL_LEFT - 1] = si.DELETION
+        interval = (position[PANEL_LEFT - 2] + 1, position[self.B_START])
+        sample = self.match_tsls(ts, h)
+        assert sample.breakpoint_intervals == [interval]
+        assert len(sample.hmm_match.mutations) == 1
+        sample = self.match_tsls(ts, h, deletions_as_missing=True)
+        assert sample.breakpoint_intervals == [interval]
+        assert len(sample.hmm_match.mutations) == 0
+
+    @pytest.mark.parametrize(
+        "deleted",
+        [
+            [PANEL_LEFT],
+            [B_START - 1],
+            [PANEL_LEFT, B_START - 1],
+            list(range(PANEL_LEFT, B_START)),
+        ],
+    )
+    def test_match_tsls_site_gaps(self, deleted):
+        # The interval is in positions: it is the same when sites that are
+        # within it are not in the tree sequence.
+        ts = self.panel()
+        position = ts.sites_position.astype(int)
+        interval = (position[PANEL_LEFT - 1] + 1, position[self.B_START])
+        h = np.delete(self.query(ts), deleted)
+        ts = ts.delete_sites(deleted)
+        sample = self.match_tsls(ts, h)
+        path = sample.hmm_match.path
+        assert sample.hmm_match.parents == [2, 3]
+        assert sample.breakpoint_intervals == [interval]
+        assert sample.breakpoint_intervals == util.parents_differ_intervals(ts, path)
+        assert sample.breakpoint_intervals == util.equal_cost_intervals(ts, h, path)
+
+    def test_match_tsls_one_segment(self):
+        ts = self.panel()
+        sample = self.match_tsls(ts, node_haplotype(ts, 3))
+        assert sample.hmm_match.parents == [3]
+        assert sample.breakpoint_intervals == []
+
+    def test_match_tsls_three_segments(self):
+        # A has mutations at the first PANEL_LEFT sites and deletions at 4
+        # sites from a_start, and B has mutations at 7 sites from B_START.
+        # The query is A, then B, then A.
+        num_b_mutations = 7
+        a_start = 30
+        tables = panel_ts(num_b_mutations, b_start=self.B_START).dump_tables()
+        for site in range(a_start, a_start + 4):
+            tables.mutations.add_row(site=site, node=2, derived_state="-")
+        tables.sort()
+        ts = tables.tree_sequence()
+        position = ts.sites_position.astype(int)
+        h = node_haplotype(ts, 2)
+        h[PANEL_LEFT : a_start - 3] = node_haplotype(ts, 3)[PANEL_LEFT : a_start - 3]
+        sample = self.match_tsls(ts, h)
+        path = sample.hmm_match.path
+        assert sample.hmm_match.parents == [2, 3, 2]
+        assert len(sample.hmm_match.mutations) == 0
+        b_end = self.B_START + num_b_mutations
+        assert sample.breakpoint_intervals == [
+            (position[PANEL_LEFT - 1] + 1, position[self.B_START]),
+            (position[b_end - 1] + 1, position[a_start]),
+        ]
+        assert sample.breakpoint_intervals == util.parents_differ_intervals(ts, path)
+        assert sample.breakpoint_intervals == util.equal_cost_intervals(ts, h, path)

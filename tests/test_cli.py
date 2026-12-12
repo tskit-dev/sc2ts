@@ -237,7 +237,6 @@ class TestRunHmm:
         d = json.loads(lines[0])
         assert d["strain"] == strain
         assert d["num_mismatches"] == 4
-        assert d["direction"] == "forward"
         assert len(d["match"]["path"]) == 1
         assert len(d["match"]["mutations"]) == 5
 
@@ -259,7 +258,6 @@ class TestRunHmm:
         d = json.loads(lines[0])
         assert d["strain"] == strains[0]
         assert d["num_mismatches"] == 4
-        assert d["direction"] == "forward"
         assert len(d["match"]["path"]) == 1
         assert len(d["match"]["mutations"]) == 0
         for line in lines[1:]:
@@ -275,7 +273,7 @@ class TestRunHmm:
         result = runner.invoke(
             cli.cli,
             f"run-hmm {fx_dataset.path} {ts_path} {strain}"
-            " --direction=reverse --num-mismatches=5 --num-threads=4",
+            " --num-mismatches=5 --num-threads=4",
             " --no-deletions-as-missing",
             catch_exceptions=False,
         )
@@ -285,7 +283,6 @@ class TestRunHmm:
         d = json.loads(lines[0])
         assert d["strain"] == strain
         assert d["num_mismatches"] == 5
-        assert d["direction"] == "reverse"
         assert len(d["match"]["path"]) == 1
         assert len(d["match"]["mutations"]) == 5
 

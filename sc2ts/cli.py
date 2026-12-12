@@ -486,12 +486,6 @@ def validate(
     help="Set the HMM likelihood threshold to this number of mutations",
 )
 @click.option(
-    "--direction",
-    type=click.Choice(["forward", "reverse"]),
-    default="forward",
-    help="Direction to run HMM in",
-)
-@click.option(
     "--num-threads",
     default=0,
     type=int,
@@ -507,7 +501,6 @@ def run_hmm(
     num_mismatches,
     deletions_as_missing,
     mismatch_threshold,
-    direction,
     num_threads,
     progress,
     verbose,
@@ -525,7 +518,6 @@ def run_hmm(
         num_mismatches=num_mismatches,
         deletions_as_missing=deletions_as_missing,
         mismatch_threshold=mismatch_threshold,
-        direction=direction,
         num_threads=num_threads,
         show_progress=progress,
     )
