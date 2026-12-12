@@ -10,6 +10,12 @@ Drops tsinfer dependency and uses tsls for HMM matching.
   [tsls](https://github.com/tskit-dev/tsls) package greatly reducing
   the time and memory required for matching.
 
+- The `breakpoint_intervals` of a recombinant are now computed by the HMM,
+  and are the positions that each breakpoint can have with the same
+  likelihood. They are as before, except that an interval now extends
+  past a site at which the parents differ if the sample is missing there,
+  or has an allele that neither parent has.
+
 Maintenance:
 
 - Require Python >= 3.12 and add support for Python 3.15.
