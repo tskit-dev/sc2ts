@@ -2983,19 +2983,29 @@ class TestBreakpointIntervals:
     def mosaics(self, ts, num, seed, *, noisy):
         """
         Return haplotypes that copy two or three nodes of the tree sequence
-        in turn. If noisy, they also have some mutations, deletions and
-        missing data.
+        in turn, where the nodes either side of each breakpoint differ at 4
+        or more sites of both of their segments, so that the match is likely
+        to be a recombinant. If noisy, they also have some mutations,
+        deletions and missing data.
         """
         rng = np.random.default_rng(seed)
         nodes = np.unique(ts.edges_child)
         H = np.array(si.node_haplotypes(ts, list(nodes)), dtype=np.int8)
         haplotypes = []
-        for _ in range(num):
+        while len(haplotypes) < num:
             k = rng.integers(2, 4)
             rows = rng.choice(len(nodes), size=k, replace=False)
             breakpoints = np.sort(
                 rng.choice(np.arange(1, ts.num_sites), size=k - 1, replace=False)
             )
+            bounds = [0, *breakpoints, ts.num_sites]
+            differ = H[rows[:-1]] != H[rows[1:]]
+            if any(
+                np.sum(differ[j, bounds[j] : bounds[j + 1]]) < 4
+                or np.sum(differ[j, bounds[j + 1] : bounds[j + 2]]) < 4
+                for j in range(k - 1)
+            ):
+                continue
             h = H[rows[0]].copy()
             for row, breakpoint in zip(rows[1:], breakpoints):
                 h[breakpoint:] = H[row, breakpoint:]
