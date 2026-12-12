@@ -291,20 +291,13 @@ class TestCostModel:
             assert list(parent) == [2]
             assert np.sum(match != h) == j
 
-    @pytest.mark.parametrize("mirror", [False, True])
     @pytest.mark.parametrize("delta", [-1, 0, 1])
-    def test_match_tsls(self, delta, mirror):
+    def test_match_tsls(self, delta):
         k = 3
         j = k + delta
         ts = panel_ts(j)
         sample = si.Sample("test", "2020-01-01", haplotype=self.query(ts))
-        si.match_tsls(
-            [sample],
-            ts,
-            num_mismatches=k,
-            mismatch_threshold=20,
-            mirror_coordinates=mirror,
-        )
+        si.match_tsls([sample], ts, num_mismatches=k, mismatch_threshold=20)
         match = sample.hmm_match
         if j >= k:
             assert match.parents == [2, 3]
@@ -498,16 +491,9 @@ class TestBreakpointRanges:
         states = {ancestral_state, other_allele(ancestral_state)}
         return min(j for j, a in enumerate(si.HMM_ALLELES) if a not in states)
 
-    def match_tsls(self, ts, h, mirror=False, **kwargs):
+    def match_tsls(self, ts, h, **kwargs):
         sample = si.Sample("test", "2020-01-01", haplotype=h)
-        si.match_tsls(
-            [sample],
-            ts,
-            num_mismatches=3,
-            mismatch_threshold=20,
-            mirror_coordinates=mirror,
-            **kwargs,
-        )
+        si.match_tsls([sample], ts, num_mismatches=3, mismatch_threshold=20, **kwargs)
         return sample
 
     def test_range(self):
@@ -547,12 +533,11 @@ class TestBreakpointRanges:
         assert path.left_min[0] == position[PANEL_LEFT - 1]
         assert path.left_max[0] == position[self.B_START + 1]
 
-    @pytest.mark.parametrize("mirror", [False, True])
-    def test_match_tsls(self, mirror):
+    def test_match_tsls(self):
         ts = self.panel()
         position = ts.sites_position.astype(int)
         h = self.query(ts)
-        sample = self.match_tsls(ts, h, mirror)
+        sample = self.match_tsls(ts, h)
         path = sample.hmm_match.path
         assert sample.hmm_match.parents == [2, 3]
         # One past the last site that must be copied from A, to the first
@@ -563,15 +548,14 @@ class TestBreakpointRanges:
         assert sample.breakpoint_intervals == util.parents_differ_intervals(ts, path)
         assert sample.breakpoint_intervals == util.equal_cost_intervals(ts, h, path)
 
-    @pytest.mark.parametrize("mirror", [False, True])
     @pytest.mark.parametrize("missing", [True, False])
-    def test_match_tsls_by_likelihood(self, mirror, missing):
+    def test_match_tsls_by_likelihood(self, missing):
         ts = self.panel()
         position = ts.sites_position.astype(int)
         h = self.query(ts)
         for site in [PANEL_LEFT - 1, self.B_START]:
             h[site] = si.MISSING if missing else self.third_allele(ts, site)
-        sample = self.match_tsls(ts, h, mirror)
+        sample = self.match_tsls(ts, h)
         path = sample.hmm_match.path
         assert sample.hmm_match.parents == [2, 3]
         interval = (position[PANEL_LEFT - 2] + 1, position[self.B_START + 1])
@@ -583,8 +567,7 @@ class TestBreakpointRanges:
         assert interval[0] <= left <= right <= interval[1]
         assert (left, right) != interval
 
-    @pytest.mark.parametrize("mirror", [False, True])
-    def test_match_tsls_deletion_as_missing(self, mirror):
+    def test_match_tsls_deletion_as_missing(self):
         ts = self.panel()
         position = ts.sites_position.astype(int)
         h = self.query(ts)
@@ -592,14 +575,13 @@ class TestBreakpointRanges:
         # side of it, whether it is a mismatch with both or missing.
         h[PANEL_LEFT - 1] = si.DELETION
         interval = (position[PANEL_LEFT - 2] + 1, position[self.B_START])
-        sample = self.match_tsls(ts, h, mirror)
+        sample = self.match_tsls(ts, h)
         assert sample.breakpoint_intervals == [interval]
         assert len(sample.hmm_match.mutations) == 1
-        sample = self.match_tsls(ts, h, mirror, deletions_as_missing=True)
+        sample = self.match_tsls(ts, h, deletions_as_missing=True)
         assert sample.breakpoint_intervals == [interval]
         assert len(sample.hmm_match.mutations) == 0
 
-    @pytest.mark.parametrize("mirror", [False, True])
     @pytest.mark.parametrize(
         "deleted",
         [
@@ -609,7 +591,7 @@ class TestBreakpointRanges:
             list(range(PANEL_LEFT, B_START)),
         ],
     )
-    def test_match_tsls_site_gaps(self, mirror, deleted):
+    def test_match_tsls_site_gaps(self, deleted):
         # The interval is in positions: it is the same when sites that are
         # within it are not in the tree sequence.
         ts = self.panel()
@@ -617,22 +599,20 @@ class TestBreakpointRanges:
         interval = (position[PANEL_LEFT - 1] + 1, position[self.B_START])
         h = np.delete(self.query(ts), deleted)
         ts = ts.delete_sites(deleted)
-        sample = self.match_tsls(ts, h, mirror)
+        sample = self.match_tsls(ts, h)
         path = sample.hmm_match.path
         assert sample.hmm_match.parents == [2, 3]
         assert sample.breakpoint_intervals == [interval]
         assert sample.breakpoint_intervals == util.parents_differ_intervals(ts, path)
         assert sample.breakpoint_intervals == util.equal_cost_intervals(ts, h, path)
 
-    @pytest.mark.parametrize("mirror", [False, True])
-    def test_match_tsls_one_segment(self, mirror):
+    def test_match_tsls_one_segment(self):
         ts = self.panel()
-        sample = self.match_tsls(ts, node_haplotype(ts, 3), mirror)
+        sample = self.match_tsls(ts, node_haplotype(ts, 3))
         assert sample.hmm_match.parents == [3]
         assert sample.breakpoint_intervals == []
 
-    @pytest.mark.parametrize("mirror", [False, True])
-    def test_match_tsls_three_segments(self, mirror):
+    def test_match_tsls_three_segments(self):
         # A has mutations at the first PANEL_LEFT sites and deletions at 4
         # sites from a_start, and B has mutations at 7 sites from B_START.
         # The query is A, then B, then A.
@@ -646,7 +626,7 @@ class TestBreakpointRanges:
         position = ts.sites_position.astype(int)
         h = node_haplotype(ts, 2)
         h[PANEL_LEFT : a_start - 3] = node_haplotype(ts, 3)[PANEL_LEFT : a_start - 3]
-        sample = self.match_tsls(ts, h, mirror)
+        sample = self.match_tsls(ts, h)
         path = sample.hmm_match.path
         assert sample.hmm_match.parents == [2, 3, 2]
         assert len(sample.hmm_match.mutations) == 0
